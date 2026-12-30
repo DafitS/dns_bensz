@@ -1,17 +1,40 @@
-name: DNS - CI
+name: DNS - CI/CD
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
     paths:
       - 'bind-config/**'
       - 'Dockerfile'
-      - 'docker-compose.yml'
       - '.dockerignore'
+      - 'docker-compose.yml'
       - '.github/workflows/**'
+    tags:
+      - 'v*.*.*'
   pull_request:
-    branches: [ "main" ]
+    branches:
+      - main
   workflow_dispatch:
+    inputs:
+      image_tag:
+       description: 'Istniejący tag obrazu Docker Hub, np. b57-1a2b3c4'
+       required: true
+       type: string
+      environment:
+       description: 'Środowisko wdrożenia'
+       required: true
+       type: choice
+       options:
+         - Testowe
+         - Produkcyjne
+      test_confirmed:
+       description: 'Czy ten obraz został wcześniej poprawnie przetestowany na TEST?'
+       required: true
+       type: choice
+       options:
+         - 'nie'
+         - 'tak'
   schedule:
     - cron: '0 3 * * 0'
 
@@ -19,29 +42,369 @@ permissions:
   contents: read
 
 jobs:
-  bind-check:
-    name: Test konfiguracji plików z folderu bind-config
+  test:
+    name: Test BIND - ${{ matrix.test }}
     runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        test:
+          - config
+          - forward
+          - reverse
 
     steps:
       - name: Pobranie repozytorium
         uses: actions/checkout@v4
 
-      - name: Instalacja narzędzi BIND
+      - name: Instalacja BIND
         run: |
           sudo apt-get update
           sudo apt-get install -y bind9-utils
 
-      - name: Sprawdzenie konfiguracji
+      - name: Przygotowanie konfiguracji
         run: |
           sudo mkdir -p /etc/bind /var/cache/bind
           sudo cp bind-config/* /etc/bind/
-          sudo named-checkconf /etc/bind/named.conf
+
+      - name: Sprawdzenie konfiguracji BIND
+        if: matrix.test == 'config'
+        run: sudo named-checkconf /etc/bind/named.conf
 
       - name: Sprawdzenie strefy forward
-        run: |
-          named-checkzone bensz.lan bind-config/db.bensz.lan
+        if: matrix.test == 'forward'
+        run: named-checkzone bensz.lan bind-config/db.bensz.lan
 
       - name: Sprawdzenie strefy reverse
+        if: matrix.test == 'reverse'
+        run: named-checkzone 60.168.192.in-addr.arpa bind-config/db.60.168.192
+
+  dockerfile:
+    name: Sprawdzenie Dockerfile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sprawdzenie składni Dockerfile
+        run: docker build --check .
+
+  soa-serial:
+    name: Kontrola numerów SOA
+    runs-on: ubuntu-latest
+    steps:
+      - name: Pobranie historii Git
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sprawdzenie zwiększenia numerów SOA
+        shell: bash
         run: |
-          named-checkzone 60.168.192.in-addr.arpa bind-config/db.60.168.192
+          set -e
+
+          if [[ "${GITHUB_EVENT_NAME}" == "schedule" || "${GITHUB_REF}" == refs/tags/* ]]; then
+            echo "Kontrola SOA pominięta dla harmonogramu lub tagu."
+            exit 0
+          fi
+
+          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
+            BASE="${{ github.event.pull_request.base.sha }}"
+            HEAD="${{ github.event.pull_request.head.sha }}"
+          elif [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            BASE="${{ github.event.before }}"
+            HEAD="${GITHUB_SHA}"
+            if [[ "$BASE" =~ ^0+$ ]]; then
+              echo "Pierwszy push - kontrola pominięta."
+              exit 0
+            fi
+          else
+            echo "Brak zmian do porównania - kontrola pominięta."
+            exit 0
+          fi
+
+          for FILE in bind-config/db.bensz.lan bind-config/db.60.168.192; do
+            if ! git cat-file -e "$BASE:$FILE" 2>/dev/null; then
+              echo "$FILE nie istniał wcześniej - pomijam."
+              continue
+            fi
+
+            if ! git diff --quiet "$BASE" "$HEAD" -- "$FILE"; then
+              OLD=$(git show "$BASE:$FILE" | awk '/Serial/ {print $1; exit}')
+              NEW=$(git show "$HEAD:$FILE" | awk '/Serial/ {print $1; exit}')
+
+              if [[ -z "$OLD" || -z "$NEW" || ! "$NEW" =~ ^[0-9]+$ || ! "$OLD" =~ ^[0-9]+$ ]]; then
+                echo "Nie można odczytać numeru SOA w $FILE."
+                exit 1
+              fi
+
+              if (( NEW <= OLD )); then
+                echo "BŁĄD: Numer SOA w $FILE nie został zwiększony: $OLD -> $NEW"
+                exit 1
+              fi
+
+              echo "OK: $FILE: $OLD -> $NEW"
+            fi
+          done
+
+  hadolint:
+    name: Analiza jakości Dockerfile
+    runs-on: ubuntu-latest
+    steps:
+      - name: Pobranie repozytorium
+        uses: actions/checkout@v4
+
+      - name: Hadolint
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: Dockerfile
+
+  
+  build-publish:
+    name: Budowanie i publikacja obrazu
+    needs:
+      - test
+      - soa-serial
+      - hadolint
+    if: github.event_name != 'pull_request' && github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ steps.meta.outputs.image_tag }}
+    steps:
+      - name: Pobranie repozytorium
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Weryfikacja tagu wersji
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          git fetch origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "BŁĄD: Tag wersji wskazuje commit spoza gałęzi main."
+            exit 1
+          fi
+
+      - name: Ustalenie tagu obrazu
+        id: meta
+        shell: bash
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          TAG="b${GITHUB_RUN_NUMBER}-${SHORT_SHA}"
+
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME#v}"
+          fi
+
+          echo "image_tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Konfiguracja Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Logowanie do Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Sprawdzenie, czy tag już istnieje
+        shell: bash
+        env:
+          IMAGE_TAG: ${{ steps.meta.outputs.image_tag }}
+          DOCKER_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: |
+          if docker manifest inspect "$DOCKER_USER/dns_bensz:$IMAGE_TAG" >/dev/null 2>&1; then
+            echo "BŁĄD: Obraz z tagiem $IMAGE_TAG już istnieje. Nie nadpisuję go."
+            exit 1
+          fi
+
+      - name: Budowanie i publikacja
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ secrets.DOCKERHUB_USERNAME }}/dns_bensz:${{ steps.meta.outputs.image_tag }}
+            ${{ github.ref == 'refs/heads/main' && format('{0}/dns_bensz:latest', secrets.DOCKERHUB_USERNAME) || '' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          pull: true
+          no-cache: ${{ github.event_name == 'schedule' }}
+
+  
+  deploy-test:
+    name: Wdrożenie i testy DNS - TEST
+    needs: build-publish
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'schedule'
+    runs-on: [self-hosted, linux, x64, test_bensz]
+    environment: Testowe
+    concurrency:
+      group: dns-testowe
+      cancel-in-progress: false
+    env:
+      OBRAZ: ${{ secrets.DOCKERHUB_USERNAME }}/dns_bensz
+      TAG: ${{ needs.build-publish.outputs.image_tag }}
+    steps:
+      - name: Pobranie repozytorium
+        uses: actions/checkout@v4
+
+      - name: Przygotowanie zmiennych Docker Compose
+        run: |
+          echo "OBRAZ=$OBRAZ" > .env
+          echo "TAG=$TAG" >> .env
+
+      - name: Wdrożenie serwera DNS
+        run: |
+          docker compose pull
+          docker compose up -d
+
+      - name: Test rekordu A
+        run: |
+          RESULT=$(docker exec serwer-dns dig +short @127.0.0.1 www.bensz.lan A)
+          echo "Otrzymano: $RESULT"
+          test "$RESULT" = "192.168.60.13"
+
+      - name: Test rekordu PTR
+        run: |
+          RESULT=$(docker exec serwer-dns dig +short @127.0.0.1 -x 192.168.60.13)
+          echo "Otrzymano: $RESULT"
+          test "$RESULT" = "prod.bensz.lan."
+
+      - name: Test rekordu SOA
+        run: |
+          RESULT=$(docker exec serwer-dns dig +short @127.0.0.1 bensz.lan SOA)
+          echo "$RESULT"
+          test -n "$RESULT"
+          echo "$RESULT" | grep -Eq '[[:space:]][0-9]{10}[[:space:]]'
+
+  
+  deploy-prod:
+    name: Wdrożenie i testy DNS - PROD
+    needs:
+      - build-publish
+      - deploy-test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, linux, x64, prod_bensz]
+    environment: Produkcyjne
+    concurrency:
+      group: dns-produkcyjne
+      cancel-in-progress: false
+    env:
+      OBRAZ: ${{ secrets.DOCKERHUB_USERNAME }}/dns_bensz
+      TAG: ${{ needs.build-publish.outputs.image_tag }}
+    steps:
+      - name: Pobranie repozytorium
+        uses: actions/checkout@v4
+
+      - name: Przygotowanie zmiennych Docker Compose
+        run: |
+          echo "OBRAZ=$OBRAZ" > .env
+          echo "TAG=$TAG" >> .env
+
+      - name: Wdrożenie serwera DNS
+        run: |
+          docker compose pull
+          docker compose up -d
+
+      - name: Test rekordu A
+        run: |
+          RESULT=$(docker exec serwer-dns dig +short @127.0.0.1 www.bensz.lan A)
+          echo "Otrzymano: $RESULT"
+          test "$RESULT" = "192.168.60.13"
+
+      - name: Test rekordu PTR
+        run: |
+          RESULT=$(docker exec serwer-dns dig +short @127.0.0.1 -x 192.168.60.13)
+          echo "Otrzymano: $RESULT"
+          test "$RESULT" = "prod.bensz.lan."
+
+      - name: Test rekordu SOA
+        run: |
+          RESULT=$(docker exec serwer-dns dig +short @127.0.0.1 bensz.lan SOA)
+          echo "$RESULT"
+          test -n "$RESULT"
+          echo "$RESULT" | grep -Eq '[[:space:]][0-9]{10}[[:space:]]'
+
+  
+  manual-deploy-test:
+    needs:
+      - test
+      - soa-serial
+      - hadolint
+    name: Ręczne wdrożenie istniejącego obrazu - TEST
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.environment == 'Testowe'
+    runs-on: [self-hosted, linux, x64, test_bensz]
+    environment: Testowe
+    concurrency:
+      group: dns-testowe
+      cancel-in-progress: false
+    env:
+      OBRAZ: ${{ secrets.DOCKERHUB_USERNAME }}/dns_bensz
+      TAG: ${{ inputs.image_tag }}
+    steps:
+      - name: Pobranie repozytorium
+        uses: actions/checkout@v4
+
+      - name: Sprawdzenie obrazu w Docker Hub
+        run: docker manifest inspect "$OBRAZ:$TAG"
+
+      - name: Wdrożenie
+        run: |
+          echo "OBRAZ=$OBRAZ" > .env
+          echo "TAG=$TAG" >> .env
+          docker compose pull
+          docker compose up -d
+
+      - name: Test DNS
+        run: |
+          RESULT=$(docker exec serwer-dns dig +short @127.0.0.1 www.bensz.lan A)
+          test "$RESULT" = "192.168.60.13"
+          RESULT=$(docker exec serwer-dns dig +short @127.0.0.1 -x 192.168.60.13)
+          test "$RESULT" = "prod.bensz.lan."
+          RESULT=$(docker exec serwer-dns dig +short @127.0.0.1 bensz.lan SOA)
+          echo "$RESULT"
+          test -n "$RESULT"
+          echo "$RESULT" | grep -Eq '[[:space:]][0-9]{10}[[:space:]]'
+
+  manual-deploy-prod:
+    needs:
+      - test
+      - soa-serial
+      - hadolint
+    name: Ręczne wdrożenie istniejącego obrazu - PROD
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.environment == 'Produkcyjne' && inputs.test_confirmed == 'tak'
+    runs-on: [self-hosted, linux, x64, prod_bensz]
+    environment: Produkcyjne
+    concurrency:
+      group: dns-produkcyjne
+      cancel-in-progress: false
+    env:
+      OBRAZ: ${{ secrets.DOCKERHUB_USERNAME }}/dns_bensz
+      TAG: ${{ inputs.image_tag }}
+    steps:
+      - name: Pobranie repozytorium
+        uses: actions/checkout@v4
+
+      - name: Sprawdzenie obrazu w Docker Hub
+        run: docker manifest inspect "$OBRAZ:$TAG"
+
+      - name: Wdrożenie
+        run: |
+          echo "OBRAZ=$OBRAZ" > .env
+          echo "TAG=$TAG" >> .env
+          docker compose pull
+          docker compose up -d
+
+      - name: Test DNS
+        run: |
+          RESULT=$(docker exec serwer-dns dig +short @127.0.0.1 www.bensz.lan A)
+          test "$RESULT" = "192.168.60.13"
+          RESULT=$(docker exec serwer-dns dig +short @127.0.0.1 -x 192.168.60.13)
+          test "$RESULT" = "prod.bensz.lan."
+          RESULT=$(docker exec serwer-dns dig +short @127.0.0.1 bensz.lan SOA)
+          echo "$RESULT"
+          test -n "$RESULT"
+          echo "$RESULT" | grep -Eq '[[:space:]][0-9]{10}[[:space:]]'
+
+
+
+
