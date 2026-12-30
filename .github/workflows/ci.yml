@@ -207,17 +207,22 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Sprawdzenie, czy tag już istnieje
+        id: check
         shell: bash
         env:
           IMAGE_TAG: ${{ steps.meta.outputs.image_tag }}
           DOCKER_USER: ${{ secrets.DOCKERHUB_USERNAME }}
         run: |
           if docker manifest inspect "$DOCKER_USER/dns_bensz:$IMAGE_TAG" >/dev/null 2>&1; then
-            echo "BŁĄD: Obraz z tagiem $IMAGE_TAG już istnieje. Nie nadpisuję go."
-            exit 1
+            echo "Obraz $IMAGE_TAG już istnieje. Używam istniejącego obrazu."
+            echo "image_exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Obraz $IMAGE_TAG nie istnieje. Zbuduję nowy."
+            echo "image_exists=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Budowanie i publikacja
+        if: steps.check.outputs.image_exists != 'true'
         uses: docker/build-push-action@v6
         with:
           context: .
