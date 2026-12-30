@@ -34,7 +34,7 @@ jobs:
 
       - name: Sprawdzenie konfiguracji
         run: |
-          sudo mkdir -p /etc/bind
+          sudo mkdir -p /etc/bind /var/cache/bind
           sudo cp bind-config/* /etc/bind/
           sudo named-checkconf /etc/bind/named.conf
 
