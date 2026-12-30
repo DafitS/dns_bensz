@@ -66,4 +66,4 @@ TEST i PROD zawsze trafia jawnie wskazany, przetestowany obraz.
 
 - przepływy w katalogu `.github/workflows/` (CI, CD, wycofanie zmian) - Część 3 projektu.
 
-- Ponowne uruchomienie CI/CD – weryfikacja wdrożenia TEST i PROD.
+- Ponowne uruchomienie CI/CD – weryfikacja wdrożenia TEST i PROD..
