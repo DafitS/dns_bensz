@@ -9,7 +9,7 @@
 ; który przechowuje odpowiedzi w swojej pamięci podręcznej.
 $TTL 300
 @   IN  SOA ns1.bensz.lan. admin.bensz.lan. (
-            2026122801 ; Serial
+            2026123001 ; Serial
             3600       ; Refresh
             600        ; Retry
             604800     ; Expire
