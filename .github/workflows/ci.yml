@@ -34,7 +34,9 @@ jobs:
 
       - name: Sprawdzenie konfiguracji
         run: |
-          named-checkconf bind-config/named.conf
+          sudo mkdir -p /etc/bind
+          sudo cp bind-config/* /etc/bind/
+          sudo named-checkconf /etc/bind/named.conf
 
       - name: Sprawdzenie strefy forward
         run: |
