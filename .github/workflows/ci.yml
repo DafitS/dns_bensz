@@ -129,9 +129,8 @@ jobs:
             fi
 
             if ! git diff --quiet "$BASE" "$HEAD" -- "$FILE"; then
-              OLD=$(git show "$BASE:$FILE" | awk '/Serial/ {print $1; exit}')
-              NEW=$(git show "$HEAD:$FILE" | awk '/Serial/ {print $1; exit}')
-
+              OLD=$(git show "$BASE:$FILE" | awk '$1 ~ /^[0-9]+$/ && /Serial/ {print $1; exit}')
+              NEW=$(git show "$HEAD:$FILE" | awk '$1 ~ /^[0-9]+$/ && /Serial/ {print $1; exit}')
               if [[ -z "$OLD" || -z "$NEW" || ! "$NEW" =~ ^[0-9]+$ || ! "$OLD" =~ ^[0-9]+$ ]]; then
                 echo "Nie można odczytać numeru SOA w $FILE."
                 exit 1

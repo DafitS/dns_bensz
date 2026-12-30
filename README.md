@@ -3,7 +3,7 @@
 Autorytatywny serwer DNS (BIND 9) w kontenerze Docker dla strefy `bensz.lan` oraz
 strefy odwrotnej `60.168.192.in-addr.arpa`. Przepływy GitHub Actions są częścią
 projektu do samodzielnego wykonania.
-
+test pod Pull Request dla G3
 ## Zawartość
 
 | Plik / katalog | Przeznaczenie |
